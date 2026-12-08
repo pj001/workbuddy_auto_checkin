@@ -169,6 +169,25 @@ def find_auth_file():
     return None
 
 
+def _versions_child(exe):
+    """5.12.3 起的 WorkBuddy.exe 是 .NET 启动器外壳：它拉起真正的 Electron 主程序
+    （同目录 versions\\<版本>\\WorkBuddy-app.exe），但不转发子进程 stdout，只回传
+    自己的 activation-log 日志，因此不能直接当解密助手用。这里返回版本号最高的
+    真实主程序；目录不存在或没有子程序时返回 None（沿用旧版单体 exe）。"""
+    entries_dir = os.path.join(os.path.dirname(exe), "versions")
+    try:
+        entries = os.listdir(entries_dir)
+    except OSError:
+        return None
+    def sort_key(name):
+        return [int(x) if x.isdigit() else 0 for x in re.split(r"[._]", name)]
+    for entry in sorted(entries, key=sort_key, reverse=True):
+        child = os.path.join(entries_dir, entry, "WorkBuddy-app.exe")
+        if os.path.isfile(child):
+            return child
+    return None
+
+
 def find_runtime():
     """定位 WorkBuddy 可执行文件：环境变量 → 常见安装目录 → 注册表。"""
     override = os.environ.get("WORKBUDDY_EXE")
@@ -184,16 +203,19 @@ def find_runtime():
             candidates.append(os.path.join(os.environ[name], "WorkBuddy", "WorkBuddy.exe"))
     for path in candidates:
         if os.path.isfile(path):
-            return os.path.abspath(path)
+            child = _versions_child(path)
+            return os.path.abspath(child or path)
     if sys.platform == "win32":
         found = _registry_runtime()
         if found:
-            return found
+            child = _versions_child(found)
+            return child or found
     # 兜底：常见非默认安装位置（含本机实测的 D:\WorkBuddy）
     for root in ("C:/", "D:/", "E:/"):
         p = os.path.join(root, "WorkBuddy", "WorkBuddy.exe")
         if os.path.isfile(p):
-            return os.path.abspath(p)
+            child = _versions_child(p)
+            return os.path.abspath(child or p)
     raise SystemExit("未找到 WorkBuddy 客户端，请设置 WORKBUDDY_EXE 环境变量")
 
 
@@ -267,10 +289,25 @@ def run_helper(exe, request):
             sys.stderr.write("解密助手仍在启动，继续等待（总时限剩余 %.0f 秒）…\n" % remaining)
     if len(out) > OUTPUT_LIMIT:
         raise SystemExit("解密助手输出超限")
+    text = out.decode("utf-8", "replace")
     try:
-        reply = json.loads(out.decode("utf-8"))
-    except (ValueError, UnicodeError):
-        raise SystemExit("解密助手返回无效结果")
+        reply = json.loads(text)
+    except ValueError:
+        # 客户端可能在 stdout 混入 activation-log 等日志行；从后往前找第一行合法 JSON。
+        reply = None
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                candidate = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(candidate, dict) and "ok" in candidate:
+                reply = candidate
+                break
+        if reply is None:
+            raise SystemExit("解密助手返回无效结果")
     if reply.get("ok") is not True:
         raise SystemExit("解密失败：" + str(reply.get("reason", "UNKNOWN")))
     return reply
