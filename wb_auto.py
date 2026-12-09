@@ -11,9 +11,12 @@
 凭证来自 GitHub Secret（由本机 refresh_token.py 注入），只读环境变量，不落盘、不打日志。
 """
 
+import base64
 import json
 import os
+import shutil
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -22,6 +25,13 @@ import urllib.request
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 REQUEST_TIMEOUT = 20
 MAX_RETRY = 3
+
+# 续期提前量：access token 剩不到这么多就续一次。
+# 每次续期 WorkBuddy 都会开一个新的 30 天 refresh 窗口，只要在窗口内续一次，
+# 这个登录态就不会死 —— 与桌面端那对「客户端一启动就被轮换」的 token 是两码事。
+REFRESH_LEAD_MS = 7 * 86400 * 1000
+# 续期请求用的客户端标识（与官方插件一致）
+WB_CLIENT_UA = "WorkBuddy/5.9.3"
 
 CODE_NO_NETWORK = -1
 
@@ -134,7 +144,7 @@ def run_checkin(headers, endpoint):
     if scode == CODE_NO_NETWORK:
         return False, {"result": "NETWORK", "report": "网络不可达，签到未完成"}
     if scode in (401, 403):
-        return False, {"result": "AUTH", "report": "认证被拒（HTTP %s），请重新运行 refresh_token.py 注入新 token" % scode}
+        return False, {"result": "AUTH", "report": "认证被拒（HTTP %s），请在本机重跑 wb_signin.py 重新登录并注入新的登录态" % scode}
     if not (200 <= scode < 300):
         return False, {"result": "ERROR", "report": "状态接口异常（HTTP %s）" % scode}
 
@@ -294,7 +304,7 @@ def run_buddy(headers, endpoint):
 
 # ---------------------------------------------------------------- 飞书
 
-def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
+def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok, notes=None):
     """推送到飞书自定义机器人。返回 (ok, reason)。
 
     重试策略与业务请求、WPS 版保持一致：
@@ -313,6 +323,9 @@ def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
         "**猫猫旅行**",
         buddy_line,
     ]
+    # 续期一类的问题要单独说：它不影响当天签到的结论，但会影响以后
+    if notes:
+        lines.extend(["", "**提醒**"] + ["· %s" % n for n in notes])
     payload = {
         "msg_type": "interactive",
         "card": {
@@ -357,18 +370,205 @@ def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
             return False, "重试 %d 次后仍异常：%s: %s" % (MAX_RETRY, type(e).__name__, e)
 
 
+# ---------------------------------------------------------------- 登录态与自动续期
+
+def session_from_env():
+    """从环境变量读登录态（wb_signin.py 导出的那一对）。没有就返回 None。"""
+    raw = os.environ.get("WB_SESSION")
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        log("  · WB_SESSION 不是合法 JSON，忽略")
+        return None
+    if not isinstance(data, dict) or not data.get("access"):
+        return None
+    return data
+
+
+def jwt_exp(token):
+    """token 是 JWT 时读它的 exp（毫秒）；不是 JWT 返回 0。"""
+    parts = str(token or "").split(".")
+    if len(parts) < 2:
+        return 0
+    seg = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(seg).decode("utf-8"))
+    except Exception:
+        return 0
+    if not isinstance(claims, dict):
+        return 0
+    return as_int(claims.get("exp")) * 1000
+
+
+def _fmt_time(ms):
+    if not ms:
+        return "未知"
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
+
+
+def needs_refresh(sess):
+    """该不该现在续期。"""
+    now = int(time.time() * 1000)
+    if not sess.get("refresh"):
+        return False  # 没有 refresh token，续不了
+    expires = as_int(sess.get("expires"))
+    refresh_expires = as_int(sess.get("refreshExpires"))
+    if expires <= 0:
+        return True   # 不知道到期时间，先续一次把状态问出来
+    if refresh_expires and refresh_expires - now <= REFRESH_LEAD_MS:
+        return True   # refresh token 自己快到期了，续一次换个新窗口
+    return expires - now <= REFRESH_LEAD_MS
+
+
+def refresh_session(sess, endpoint):
+    """用 refresh token 续期，拿回新的一对。失败抛异常，由调用方决定怎么兜底。"""
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": WB_CLIENT_UA,
+        "X-Refresh-Token": sess.get("refresh") or "",
+        "X-Auth-Refresh-Source": "plugin",
+        "X-Domain": sess.get("domain") or "copilot.tencent.com",
+    }
+    code, body = post(endpoint + "/v2/plugin/auth/token/refresh", headers, {})
+    bcode = body.get("code") if isinstance(body, dict) else None
+    if code == 401 or bcode == 12153:
+        raise RuntimeError("refresh token 被拒绝（HTTP %s，code %s）：%s"
+                           % (code, bcode, (body or {}).get("msg")))
+    if code == CODE_NO_NETWORK:
+        raise RuntimeError("网络不可达")
+    if not (200 <= code < 300) or bcode not in (0, None):
+        raise RuntimeError("续期失败（HTTP %s，code %s）：%s"
+                           % (code, bcode, (body or {}).get("msg")))
+    data = unwrap(body)
+    if not data.get("accessToken"):
+        raise RuntimeError("WorkBuddy 没有给新的 access token")
+
+    now = int(time.time() * 1000)
+    out = dict(sess)
+    out["access"] = data["accessToken"]
+    expires = as_int(data.get("expiresAt"))
+    if expires <= 0:
+        expires = now + as_int(data.get("expiresIn")) * 1000
+    out["expires"] = expires
+    if data.get("refreshToken"):
+        out["refresh"] = data["refreshToken"]
+        refresh_expires = as_int(data.get("refreshExpiresAt"))
+        if refresh_expires <= 0:
+            refresh_expires = now + as_int(data.get("refreshExpiresIn")) * 1000
+        if refresh_expires <= 0:
+            refresh_expires = jwt_exp(data["refreshToken"])  # 没说就读它自己的声明
+        out["refreshExpires"] = refresh_expires
+    else:
+        # 旧的 refresh token 已被消费，而 WorkBuddy 没有补发新的：这个登录态
+        # 没有下一次续期机会了。如实记下来，别让它假装还能续。
+        out["refresh"] = ""
+        out["refreshExpires"] = 0
+    if data.get("domain"):
+        out["domain"] = data["domain"]
+    return out
+
+
+def save_session(sess):
+    """把续期后的登录态写回 GitHub Secret。
+
+    写回失败不致命：本次运行手里还有新的 access token。但 Secret 里那份旧
+    refresh token 已经被消费了，所以必须把这件事喊出来，让人尽快重跑 wb_signin.py。
+    """
+    name = os.environ.get("WB_SESSION_SECRET")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not name or not repo:
+        return False, "未指定 Secret 名或仓库（不在 GitHub Actions 里？）"
+    if shutil.which("gh") is None:
+        return False, "runner 上没有 gh CLI"
+    if not os.environ.get("GH_TOKEN"):
+        return False, "缺少 GH_TOKEN"
+    payload = json.dumps(sess, ensure_ascii=False)
+    proc = subprocess.run(
+        ["gh", "secret", "set", name, "--repo", repo],
+        input=payload.encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0:
+        return False, proc.stderr.decode("utf-8", "replace").strip()
+    return True, ""
+
+
+def persist_ready():
+    """能不能把新登录态写回 Secret。
+
+    refresh token 是一次性的：一旦拿去换新的一对，Secret 里那份当场作废。
+    所以「有写回能力」必须在续期之前确认 —— 否则就是把唯一的那张票
+    用掉了却没能存回来，登录态彻底断掉。
+    """
+    return bool(
+        os.environ.get("WB_SESSION_SECRET")
+        and os.environ.get("GITHUB_REPOSITORY")
+        and os.environ.get("GH_TOKEN")
+        and shutil.which("gh")
+    )
+
+
 # ---------------------------------------------------------------- 主流程
 
 def main():
     token = os.environ.get("WB_ACCESS_TOKEN")
     webhook = os.environ.get("FEISHU_WEBHOOK")
     endpoint = os.environ.get("WB_ENDPOINT") or DEFAULT_ENDPOINT
+    warnings = []
+
+    # 登录态（wb_signin.py 导出的那一对）优先于单个 access token：
+    # 只有它带 refresh token，才能自动续期。
+    sess = session_from_env()
+    if sess:
+        token = sess["access"]
 
     if not token:
-        log("缺少环境变量 WB_ACCESS_TOKEN（请在本机运行 refresh_token.py 注入 GitHub Secret）")
+        log("缺少登录凭证：请在本机运行 wb_signin.py 写入 WB_SESSION"
+            "（或用 refresh_token.py 写入 WB_ACCESS_TOKEN，但那种不会自动续期）")
         return 2
     if not webhook:
         log("缺少环境变量 FEISHU_WEBHOOK")
+
+    # 自动续期：access token 快到期就换一次，并把新的一对写回 Secret。
+    # 续期失败不中断本次运行 —— 旧 access token 还在有效期内就继续用。
+    need_renew = bool(sess and needs_refresh(sess))
+    if need_renew and not persist_ready():
+        warnings.append(
+            "缺少 WB_SYNC_TOKEN（或 gh CLI），本次跳过续期：没有写回能力时续期会白白"
+            "消费掉 Secret 里唯一的 refresh token，登录态会彻底断掉。"
+            "access token 在 %s 到期，到期前后请在本机重跑 wb_signin.py"
+            % _fmt_time(as_int(sess.get("expires")))
+        )
+        log("  [续期] 跳过：未配置 WB_SYNC_TOKEN，无法写回 Secret")
+        need_renew = False
+
+    if need_renew:
+        try:
+            renewed = refresh_session(sess, endpoint)
+            sess = renewed
+            token = renewed["access"]
+            log("  [续期] 已换新 access token，到期 %s" % _fmt_time(renewed.get("expires")))
+            if not renewed.get("refresh"):
+                warnings.append("WorkBuddy 续期时没有补发新的 refresh token，这个登录态不能再自动续期了")
+            ok, why = save_session(renewed)
+            if ok:
+                log("  [续期] 新登录态已写回 Secret %s" % os.environ.get("WB_SESSION_SECRET"))
+            else:
+                warnings.append("续期成功但写回 Secret 失败（%s）：Secret 里的 refresh token 已作废，"
+                                "请尽快在本机重跑 wb_signin.py" % why)
+                log("  [续期] 写回 Secret 失败：%s" % why)
+        except Exception as e:
+            expires = as_int(sess.get("expires"))
+            if expires and expires - int(time.time() * 1000) > 0:
+                warnings.append("自动续期失败（%s），本次沿用旧 token" % e)
+                log("  [续期] 失败（沿用旧 token）：%s" % e)
+            else:
+                warnings.append("自动续期失败（%s），旧 token 也已过期" % e)
+                log("  [续期] 失败：%s" % e)
 
     headers = {
         "Accept": "application/json",
@@ -397,13 +597,15 @@ def main():
     # 推送状态与业务结论分开呈现：失败原因可诊断，但不污染签到结论
     push_ok, push_reason = None, "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"
     if webhook:
-        push_ok, push_reason = push_feishu(webhook, "每日自动化", checkin_line, buddy_line, overall_ok)
+        push_ok, push_reason = push_feishu(webhook, "每日自动化", checkin_line, buddy_line,
+                                           overall_ok, warnings)
 
     result = {
         "checkin": {"ok": checkin_ok, **checkin},
         "buddy": {k: v for k, v in buddy.items() if k != "notes"},
         "push": {"ok": push_ok, "reason": push_reason},
         "overall_ok": overall_ok,
+        "warnings": warnings,
     }
     print("RESULT_JSON " + json.dumps(result, ensure_ascii=False))
 
@@ -417,6 +619,8 @@ def main():
                 f.write("| 项目 | 结论 |\n| --- | --- |\n")
                 f.write("| 签到 | %s |\n" % checkin_line)
                 f.write("| 猫猫旅行 | %s |\n" % buddy_line)
+                for w in warnings:
+                    f.write("| 提醒 | %s |\n" % w)
                 f.write("| 飞书推送 | %s |\n" % push_line)
                 f.write("| 整体 | %s |\n" % ("成功（签到已达成）" if overall_ok else "失败（签到未达成）"))
         except OSError as e:

@@ -22,6 +22,9 @@ on:
         required: false
         default: ""
 
+# 注意：permissions 里没有 secrets 这个键。写上未知键会让整个 workflow 校验失败
+# （Unexpected value 'secrets'），定时任务直接不运行 —— GITHUB_TOKEN 本身也没有
+# 管理仓库 Secret 的权限。所以写回用的是你本人创建的 PAT（WB_SYNC_TOKEN）。
 permissions:
   contents: read
 
@@ -74,6 +77,22 @@ jobs:
           T8: ${{ secrets.WB_ACCESS_TOKEN_8 }}
           T9: ${{ secrets.WB_ACCESS_TOKEN_9 }}
           T10: ${{ secrets.WB_ACCESS_TOKEN_10 }}
+          # 登录态（含 refresh token）：账号 1 兼容无后缀 Secret，账号 N 用 WB_SESSION_N
+          S0: ${{ secrets.WB_SESSION }}
+          S1: ${{ secrets.WB_SESSION_1 }}
+          S2: ${{ secrets.WB_SESSION_2 }}
+          S3: ${{ secrets.WB_SESSION_3 }}
+          S4: ${{ secrets.WB_SESSION_4 }}
+          S5: ${{ secrets.WB_SESSION_5 }}
+          S6: ${{ secrets.WB_SESSION_6 }}
+          S7: ${{ secrets.WB_SESSION_7 }}
+          S8: ${{ secrets.WB_SESSION_8 }}
+          S9: ${{ secrets.WB_SESSION_9 }}
+          S10: ${{ secrets.WB_SESSION_10 }}
+          # 续期后要把新的登录态写回 Secret。
+          # 必须是 PAT（细粒度、仅本仓库、权限 Secrets: Read and write），
+          # GITHUB_TOKEN 没这个权限 —— 用它会 403，而 refresh token 已被消费。
+          GH_TOKEN: ${{ secrets.WB_SYNC_TOKEN }}
         run: |
           # GitHub 默认 bash -e；这里要收集每个账号的退出码再继续，先关掉 -e
           set +e
@@ -136,15 +155,32 @@ jobs:
             if [ "$n" = "1" ] && [ -z "$token" ]; then
               token="${T0:-}"
             fi
-            if [ -z "$token" ]; then
-              echo "账号 $n 未配置 token，跳过"
+            # 登录态（含 refresh token）：有它才能自动续期
+            session_var="S$n"
+            session="${!session_var:-}"
+            if [ "$n" = "1" ] && [ -z "$session" ]; then
+              session="${S0:-}"
+            fi
+            if [ -z "$token" ] && [ -z "$session" ]; then
+              echo "账号 $n 未配置 token / 登录态，跳过"
               continue
+            fi
+            # 写回时要用「当初读到它的那个」Secret 名，否则会写到另一个槽位去
+            if [ "$n" = "1" ]; then
+              if [ -n "${S1:-}" ]; then
+                session_name="WB_SESSION_1"
+              else
+                session_name="WB_SESSION"
+              fi
+            else
+              session_name="WB_SESSION_$n"
             fi
 
             count=$((count + 1))
             echo "=== 账号 $n ==="
             # 单账号运行时不带 webhook，避免每个账号各推一张卡；最后统一推送
-            WB_ACCESS_TOKEN="$token" FEISHU_WEBHOOK= \
+            WB_ACCESS_TOKEN="$token" WB_SESSION="$session" \
+              WB_SESSION_SECRET="$session_name" FEISHU_WEBHOOK= \
               "$PY" wb_auto.py | tee "$DIR/acc-$n.log"
             code=${PIPESTATUS[0]}
             if [ "$code" -ne 0 ]; then
@@ -161,7 +197,7 @@ jobs:
           done
 
           if [ "$count" -eq 0 ]; then
-            echo "::error::没有任何账号配置了 token，请检查 Secret WB_ACCESS_TOKEN / WB_ACCESS_TOKEN_N"
+            echo "::error::没有任何账号配置了登录态，请检查 Secret WB_SESSION / WB_SESSION_N（或 WB_ACCESS_TOKEN / WB_ACCESS_TOKEN_N）"
             exit 1
           fi
 
@@ -186,6 +222,12 @@ jobs:
                   rows = [json.loads(line) for line in f if line.strip()]
           rows.sort(key=lambda r: r.get("account_index", 0))
 
+          # 续期一类的提醒单独汇总：不影响当天结论，但要说出来
+          warnings = []
+          for r in rows:
+              for w in r.get("warnings") or []:
+                  warnings.append("%s：%s" % (r["account"], w))
+
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as f:
@@ -200,6 +242,8 @@ jobs:
                           ))
                   else:
                       f.write("- 本轮没有产出任何账号结论，请查看上方日志\n")
+                  for w in warnings:
+                      f.write("- 提醒：%s\n" % w)
                   f.write("\n")
 
           if not rows:
@@ -226,6 +270,7 @@ jobs:
                   checkin_line,
                   buddy_line,
                   overall_ok,
+                  warnings,
               )
 
           push_line = "✅ 已推送飞书" if push_ok else "❌ 推送失败：%s" % reason

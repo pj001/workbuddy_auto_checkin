@@ -14,9 +14,15 @@ WorkBuddy「Buddy 加油站」的每日自动化：**签到领积分**、**派�
 > | 多账号 | 支持（`WB_ACCESS_COUNT` 控制数量，只推一张卡） | 暂不支持 |
 > | 结果 | Actions 日志 / 飞书卡片 | 直接回写表格 / 飞书卡片 |
 >
-> 两种版本的 token 都由本机导出一次（[第 4 步](#第-4-步导出登录凭证二选一)）：
-> 装了 Python 就跑 `refresh_token.py`；没装 Python 直接下载仓库里的
-> **`refresh_token.exe`** 双击运行，无需任何环境。
+> 两种版本的 token 都由本机导出一次（[第 4 步](#第-4-步导出登录凭证三选一)）：
+> 装了 Python 就跑 `wb_signin.py`（**推荐**）或 `refresh_token.py`；没装 Python
+> 直接下载仓库里的 **`refresh_token.exe`** 双击运行，无需任何环境。
+>
+> **关于「token 又过期了」**：`refresh_token.py` 导出的是**桌面端自己的**登录态，
+> 而桌面端每次启动都会自己续期、换一个新的 refresh token，旧的那个当场作废 ——
+> 所以它约 28 天就得手动重导一次。
+> `wb_signin.py` 走的是**插件自己的**浏览器登录态（桌面端管不着），
+> 云端会在 access token 快到期时自动续期并把新的一对写回 Secret，**配好之后基本不用再管**。
 
 ## 特性
 
@@ -25,6 +31,7 @@ WorkBuddy「Buddy 加油站」的每日自动化：**签到领积分**、**派�
 - **多账号** — 账号数量由 `WB_ACCESS_COUNT` 控制（最多 10 个），在同一个 job 内循环：`WB_ACCESS_TOKEN` 即账号 1，`WB_ACCESS_TOKEN_2..N` 依次对应；飞书合并成一张卡片
 - **幂等** — 先查状态再决定是否领取；已签不重领，已派不重派
 - **结论解耦** — 猫猫模块任何异常都不影响签到结论；整体成败只看签到
+- **自动续期** — 用 `wb_signin.py` 导出的登录态（access + refresh 一对），云端在 access token 快到期时自动换一次并写回 Secret，长期有效，不用手动重导
 - **零明文入库** — 仓库不含任何凭据；token 由本机脚本导出后写入 GitHub Secret
 
 ## 工作原理
@@ -99,14 +106,40 @@ WorkBuddy「Buddy 加油站」的每日自动化：**签到领积分**、**派�
 2. 群设置 → **群机器人** → **添加机器人** → **自定义机器人**
 3. 复制它给你的地址，形如 `https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx`
 
-### 第 4 步：导出登录凭证（二选一）
+### 第 4 步：导出登录凭证（三选一）
+
+| 方式 | 命令 | 自动续期 | 适合谁 |
+| --- | --- | --- | --- |
+| **A（推荐）** | `python wb_signin.py --gh-repo 你的用户名/workbuddy_auto_checkin` | ✅ 会 | 愿意做一次浏览器登录，想长期免维护 |
+| **B** | `python refresh_token.py --gh-repo 你的用户名/workbuddy_auto_checkin` | ❌ 不会 | 只想要一个 access token |
+| **C** | 双击 `refresh_token.exe` | ❌ 不会 | 没装 Python |
+
+#### 方式 A：浏览器登录（推荐，配一次管很久）
+
+```
+python wb_signin.py --gh-repo 你的用户名/workbuddy_auto_checkin
+```
+
+脚本会打开浏览器让你登录 WorkBuddy，登录完自动把登录态写进两个 Secret：
+
+- `WB_SESSION` —— access token + refresh token + 到期时间（**云端靠它自动续期**）
+- `WB_ACCESS_TOKEN` —— 单独的 access token（兼容旧流程，冗余但无害）
+
+> 配好之后基本不用再管：云端每次运行前会看 access token 是不是快到期，
+> 快到期就自己换一个，并把新的登录态写回 `WB_SESSION`。
+>
+> 多账号：切换登录到第 N 个账号后跑
+> `python wb_signin.py --gh-repo OWNER/REPO --secret-name WB_SESSION_2`，
+> 第 N 个账号就用 `WB_SESSION_N`。没有 gh CLI 时脚本会打印 session JSON，手动建 Secret 贴进去即可。
+
+#### 方式 B / C：从桌面端导出 access token
 
 **先选运行形式：**
 
 - **没装 Python？** 直接双击仓库里的 **`refresh_token.exe`**（用法与 `.py` 完全一致，把下面命令里的 `python refresh_token.py` 换成 `refresh_token.exe` 即可）。首次运行 Windows SmartScreen 可能拦截，点 **更多信息 → 仍要运行**。
 - 装了 Python：继续往下按命令操作（脚本零第三方依赖，只需 Python 3.8+）。
 
-**方式 A：电脑上装了 gh CLI —— 自动写入，最省事**
+**方式 B：电脑上装了 gh CLI —— 自动写入**
 
 在项目文件夹里运行：
 
@@ -120,7 +153,7 @@ python refresh_token.py --gh-repo 你的用户名/workbuddy_auto_checkin
 > `python refresh_token.py --gh-repo OWNER/REPO --secret-name WB_ACCESS_TOKEN_2`
 > （`refresh_token.exe` 是旧版打包，暂不支持这个参数；没有 Python 时请在网页手动建 Secret。）
 
-**方式 B：没装 gh CLI —— 先打印出来，再手动粘贴**
+**方式 C：没装 gh CLI —— 先打印出来，再手动粘贴**
 
 在项目文件夹里运行：
 
@@ -144,11 +177,13 @@ python refresh_token.py
 
 | Name | Secret 里填什么 |
 | --- | --- |
-| `WB_ACCESS_TOKEN` | 第 4 步方式 B 复制的那串字符（账号 1） |
+| `WB_SESSION` | **推荐**：第 4 步方式 A 写进来的登录态（账号 1）；填了它才会自动续期 |
+| `WB_ACCESS_TOKEN` | 第 4 步方式 C 复制的那串字符（账号 1）；兼容旧流程，不填也能跑 |
 | `FEISHU_WEBHOOK` | 第 3 步拿到的飞书机器人地址 |
+| `WB_SESSION_N` | **可选**：第 N 个账号的登录态（`_2`…`_10`），见下方「多账号」 |
 | `WB_ACCESS_TOKEN_N` | **可选**：第 N 个账号的 token（`_2`…`_10`），见下方「多账号」 |
 
-> 方式 A 已经自动写入 `WB_ACCESS_TOKEN` 的，这里只需要再填 `FEISHU_WEBHOOK` 一条。
+> 方式 A 已经自动写入 `WB_SESSION` 与 `WB_ACCESS_TOKEN` 的，这里只需要再填 `FEISHU_WEBHOOK` 一条。
 > 填完这个页面应该能看到两条记录（如上面截图所示）。
 >
 > 多账号：在同页面的 **Variables** 里新建 `WB_ACCESS_COUNT=2`（数字），就会跑账号 1、2，详见下方「多账号」。
@@ -168,15 +203,17 @@ python refresh_token.py
 账号数量由**仓库变量 `WB_ACCESS_COUNT`** 控制，最多支持 10 个账号位，全部在**同一个 job 里循环执行**：
 
 1. 在仓库 **Settings → Secrets and variables → Actions → Variables** 新建 `WB_ACCESS_COUNT`，值填账号数量（例如 `2`），就会跑账号 1..2。误建在 Secrets 下也能识别，但建议用 Variables。
-2. **每个账号分别导出 token**：在 WorkBuddy 里登录该账号，然后运行
-   `python refresh_token.py --gh-repo OWNER/REPO --secret-name WB_ACCESS_TOKEN_2`
-   第 N 个账号就把名称换成 `WB_ACCESS_TOKEN_N`；账号 1 可以省略这个参数（默认写 `WB_ACCESS_TOKEN`）。
-3. 账号 1 用 `WB_ACCESS_TOKEN`（也可以改用 `WB_ACCESS_TOKEN_1`）；账号 N 用 `WB_ACCESS_TOKEN_N`。
-4. 没配 token 的账号直接跳过，日志里显示「账号 N 未配置 token，跳过」，不占 runner、不发请求。
+2. **每个账号分别导出登录态**：切换到该账号后运行
+   `python wb_signin.py --gh-repo OWNER/REPO --secret-name WB_SESSION_2`
+   第 N 个账号就把名称换成 `WB_SESSION_N`；账号 1 可以省略这个参数（默认写 `WB_SESSION`）。
+3. 账号 1 用 `WB_SESSION`（也可以改用 `WB_SESSION_1`）；账号 N 用 `WB_SESSION_N`。
+   脚本会顺带写一条兼容用的 access token Secret，**名称跟着账号走**：`WB_SESSION` → `WB_ACCESS_TOKEN`，`WB_SESSION_2` → `WB_ACCESS_TOKEN_2`，不会覆盖账号 1。
+   只填 `WB_ACCESS_TOKEN_N` 也能跑，但那种不会自动续期，约 28 天要手动重导一次。
+4. 没配登录态的账号直接跳过，日志里显示「账号 N 未配置 token / 登录态，跳过」，不占 runner、不发请求。
 5. 已配置的账号按编号顺序串行执行，单个账号失败只记 warning，不影响其他账号；全部跑完后汇总成**一张**飞书卡（按编号排序），step summary 是多账号表格。
 6. **手动运行可以在 Run workflow 面板里填 `accounts`**（逗号分隔，如 `1,2,5`），会覆盖 `WB_ACCESS_COUNT`；留空则按 `WB_ACCESS_COUNT` 执行。
 7. 超过 10 个账号：在 `.github/workflows/daily.yml` 的 `T1..T10` 后加 `T11`，并把上限判断改到 11。
-8. token 各自约 28 天过期，更新对应 Secret 即可。
+8. 用 `wb_signin.py` 导出的登录态会自动续期，不用管；用 `refresh_token.py` 导出的 token 约 28 天过期，更新对应 Secret 即可。
 
 > 为什么是固定 10 个槽位？GitHub 无法在运行时枚举或读取 Secret，只能按固定编号逐个尝试。所有槽位在同一个 job 里循环，空槽位只多一行日志，不会多起 job。
 
@@ -189,8 +226,10 @@ python refresh_token.py
 | 名称 | 类型 | 说明 |
 | --- | --- | --- |
 | `WB_ACCESS_COUNT` | Variable | 账号数量（如 `2`），决定定时任务跑账号 1..N；默认 1，最大 10 |
-| `WB_ACCESS_TOKEN` | Secret | 账号 1 的 token；也兼容 `WB_ACCESS_TOKEN_1` |
-| `WB_ACCESS_TOKEN_N` | Secret | 第 N 个账号的 token（`_2`…`_10`），没配则跳过 |
+| `WB_SESSION` | Secret | 账号 1 的登录态（access + refresh + 到期时间）；也兼容 `WB_SESSION_1` |
+| `WB_SESSION_N` | Secret | 第 N 个账号的登录态（`_2`…`_10`），没配则跳过 |
+| `WB_ACCESS_TOKEN` | Secret | 账号 1 的 access token（兼容旧流程）；也兼容 `WB_ACCESS_TOKEN_1` |
+| `WB_ACCESS_TOKEN_N` | Secret | 第 N 个账号的 access token（`_2`…`_10`），没配则跳过 |
 | `FEISHU_WEBHOOK` | Secret | 飞书机器人地址，缺失则不推送 |
 | `WB_ENDPOINT` | 环境变量 | 接口地址，默认 `https://copilot.tencent.com` |
 
@@ -200,11 +239,25 @@ python refresh_token.py
 
 `wb_auto.py` 本身仍是单账号逻辑，多账号由 workflow 在同一个 job 里循环调用实现。
 
+#### 配 `WB_SYNC_TOKEN`（自动续期必需）
+
+`GITHUB_TOKEN` 只能读写仓库内容，**不能管理 Secret**，所以「续期后把新登录态写回 Secret」这一步必须用你本人的 PAT。没有它，脚本会**主动跳过续期**——因为 refresh token 是一次性的，换新却在写回前失败，等于把唯一的登录态作废了。
+
+1. 打开 [Fine-grained tokens](https://github.com/settings/personal-access-tokens/new) → 新建
+2. **Repository access** 选 *Only select repositories* → 只勾这个仓库
+3. **Permissions → Repository permissions → Secrets** 设为 *Read and write*（其余留 No access）
+4. 生成后复制，存成仓库 Secret `WB_SYNC_TOKEN`
+
+> 也可以用经典 PAT，勾 `repo` 即可，但细粒度更安全。这个 token 只用来写 Secret，别拿去别处用。
+
 ### Actions 侧（`wb_auto.py`）
 
 | 变量 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `WB_ACCESS_TOKEN` | 是 | — | 访问令牌。缺失则直接退出（exit 2） |
+| `WB_SESSION` | 否 | — | 登录态 JSON（access + refresh + 到期时间）。有它才会自动续期；没有就退化成只用 `WB_ACCESS_TOKEN` |
+| `WB_ACCESS_TOKEN` | 是\* | — | 访问令牌。`WB_SESSION` 缺失时才用它；两者都没有则退出（exit 2） |
+| `WB_SESSION_SECRET` | 否 | — | 续期后把新登录态写回哪个 Secret（由 workflow 传入） |
+| `WB_SYNC_TOKEN` | 续期必填 | — | **你本人的 PAT**，写回 Secret 用。`GITHUB_TOKEN` 没有管理 Secret 的权限，用它一定 403。见下方「配 `WB_SYNC_TOKEN`」 |
 | `FEISHU_WEBHOOK` | 建议 | — | 飞书自定义机器人地址。缺失则不推送，仅打印日志 |
 | `WB_ENDPOINT` | 否 | `https://copilot.tencent.com` | 接口地址 |
 | `WB_RESULT_FILE` | 否 | — | 写入 Markdown 汇总表，供 Actions 的 step summary 使用 |
@@ -241,7 +294,10 @@ python refresh_token.py
 | 猫猫在途中 | 汇报位置与预计到家时间，不派出 | `IN_TRIP` |
 | 猫猫空闲且名额未用完 | 派出一趟 | `DEPARTED` |
 | 今日名额已用完 | 读服务端 `daily_limit_reached`，不派出 | `LIMIT_REACHED` |
-| 认证被拒（401/403） | 提示重新运行 `refresh_token.py` | `AUTH` |
+| 认证被拒（401/403） | 提示重新运行 `wb_signin.py`（或 `refresh_token.py`） | `AUTH` |
+| access token 快到期 | 自动续期，把新登录态写回 Secret，签到照常 | 正常 |
+| 自动续期失败 | 旧 token 还在有效期内就沿用；飞书卡与 step summary 给出「提醒」 | 正常（带提醒） |
+| 未配 `WB_SYNC_TOKEN` | **主动跳过续期**（换新却写不回会作废唯一的登录态），提醒里给出 access token 到期日 | 正常（带提醒） |
 | 网络不可达 | 有限重试后汇报，不误报成功 | `NETWORK` |
 | 猫猫模块异常 | 捕获后单独汇报，不影响签到 | `ERROR` |
 | 旅行状态取值未知 | 原样汇报，不做写操作 | `UNKNOWN_STATE` |
@@ -255,7 +311,7 @@ python refresh_token.py
 | --- | --- |
 | `0` | 签到成功 |
 | `1` | 签到未达成（猫猫失败不在此列） |
-| `2` | 缺少 `WB_ACCESS_TOKEN` |
+| `2` | 缺少登录凭证（`WB_SESSION` 与 `WB_ACCESS_TOKEN` 都没有） |
 
 workflow 在同一个 job 里逐个账号执行，收集各自的退出码，只对未完成的账号发 `::warning::`，不会因个别账号失败中断整轮或让运行变红。因此一次运行显示绿色不代表签到一定成功——**以日志、step summary 与飞书卡片为准**。
 
@@ -266,6 +322,7 @@ workflow 在同一个 job 里逐个账号执行，收集各自的退出码，只
 ```text
 POST /v2/billing/meter/checkin-activity-status   查询今日签到状态
 POST /v2/billing/meter/daily-checkin             领取签到积分（已签返回 code 10001）
+POST /v2/plugin/auth/token/refresh               用 refresh token 续期（换新的一对）
 
 GET  /v2/activity/growth/buddy/travel/status     查询旅行状态
 POST /v2/activity/growth/buddy/travel/claim      领取已到家的旅行积分
@@ -278,8 +335,9 @@ POST /v2/activity/growth/buddy/travel/depart     派出一趟
 ## 项目结构
 
 ```text
-wb_auto.py                    云端执行主体：签到、领奖、派出、推送
-refresh_token.py              本机一次性操作：导出 token / 写入 Secret
+wb_auto.py                    云端执行主体：签到、领奖、派出、推送、自动续期
+wb_signin.py                  本机一次性操作：浏览器登录、导出登录态 / 写入 Secret
+refresh_token.py              本机一次性操作：导出桌面端 token / 写入 Secret
 refresh_token.exe             上者的免 Python 打包版（Windows x64，双击即用）
 .github/workflows/daily.yml   cron 定义与执行步骤
 wps/                          WPS 金山文档版（脚本 + 说明，见 wps/README.md）
@@ -293,12 +351,24 @@ wps/                          WPS 金山文档版（脚本 + 说明，见 wps/RE
 - 仓库内不含任何凭据；token 只存在于 GitHub Secret 与运行时内存
 - 解密助手只含固定代码，加密信封走 stdin，不经过 argv；密钥用后清零，不写临时文件
 - 明文 token 不进入命令行、环境变量或日志；`--gh-repo` 模式下经 stdin 交给 `gh`
+- 登录态（access + refresh）只存在 Secret 与运行时内存，续期后写回同样只经 stdin
 - 所有响应打印前过 `masked()` 脱敏，长字符串仅保留首尾若干字符
 - 写操作仅在网络异常时有限重试，依赖服务端幂等避免重复提交
 
 ## 常见问题
 
-**令牌过期** — token 由客户端签发，有效期约 28 天（`expiresIn` 2419200）。日志或飞书出现「认证被拒」时，本机重跑 `python refresh_token.py --gh-repo OWNER/REPO` 覆盖即可（`OWNER/REPO` 换成你自己的仓库；exe 同理：`refresh_token.exe --gh-repo OWNER/REPO`）。多账号要逐个账号登录后重导，加 `--secret-name WB_ACCESS_TOKEN_N` 直接更新对应编号的 Secret（例如 `--secret-name WB_ACCESS_TOKEN_2`）。
+**令牌过期 / 「认证被拒」** — 分两种情况：
+
+- **用的是 `wb_signin.py` 导出的 `WB_SESSION`**：正常情况下云端会自己续期，不用你管。
+  日志里出现「[续期] 失败」说明 refresh token 被拒（`12153`），本机重跑一次
+  `python wb_signin.py --gh-repo OWNER/REPO` 重新登录即可；飞书卡片出现
+  「续期成功但写回 Secret 失败」的提醒，同样重跑一次。
+- **用的是 `refresh_token.py` 导出的 `WB_ACCESS_TOKEN`**：桌面端登录态由客户端签发，
+  有效期约 28 天（`expiresIn` 2419200），而且**桌面端每次启动都会轮换一次**，
+  导出的副本会提前作废。本机重跑 `python refresh_token.py --gh-repo OWNER/REPO`
+  覆盖即可（`OWNER/REPO` 换成你自己的仓库；exe 同理：`refresh_token.exe --gh-repo OWNER/REPO`）。
+  多账号要逐个账号登录后重导，加 `--secret-name WB_ACCESS_TOKEN_N` 更新对应编号的 Secret。
+  想一劳永逸就改用 `wb_signin.py`。
 
 **只跑了账号 1 / 只签到一个账号** — 检查变量 `WB_ACCESS_COUNT` 是否大于 1，以及 `WB_ACCESS_TOKEN_2` 等编号 Secret 是否存在（账号 1 用 `WB_ACCESS_TOKEN`，账号 2 用 `WB_ACCESS_TOKEN_2`…）。`WB_ACCESS_COUNT` 默认 1，手动运行时也可以在 `accounts` 输入框里直接指定。
 
