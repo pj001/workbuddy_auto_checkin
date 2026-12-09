@@ -255,7 +255,7 @@ python refresh_token.py
 | 变量 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `WB_SESSION` | 否 | — | 登录态 JSON（access + refresh + 到期时间）。有它才会自动续期；没有就退化成只用 `WB_ACCESS_TOKEN` |
-| `WB_ACCESS_TOKEN` | 是\* | — | 访问令牌。`WB_SESSION` 缺失时才用它；两者都没有则退出（exit 2） |
+| `WB_ACCESS_TOKEN` | 是\* | — | 访问令牌。`WB_SESSION` 缺失时才用它（续期时脚本会把它一起更新，不会留成过期票）；两者都没有则退出（exit 2） |
 | `WB_SESSION_SECRET` | 否 | — | 续期后把新登录态写回哪个 Secret（由 workflow 传入） |
 | `WB_SYNC_TOKEN` | 续期必填 | — | **你本人的 PAT**，写回 Secret 用。`GITHUB_TOKEN` 没有管理 Secret 的权限，用它一定 403。见下方「配 `WB_SYNC_TOKEN`」 |
 | `FEISHU_WEBHOOK` | 建议 | — | 飞书自定义机器人地址。缺失则不推送，仅打印日志 |

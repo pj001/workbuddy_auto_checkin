@@ -471,6 +471,33 @@ def refresh_session(sess, endpoint):
     return out
 
 
+def access_secret_name(session_name):
+    """登录态 Secret 名 -> 兼容用的 access token Secret 名。
+
+    WB_SESSION -> WB_ACCESS_TOKEN；WB_SESSION_2 -> WB_ACCESS_TOKEN_2。
+    其它自定义名字返回 None：不猜后缀，免得写错槽位。
+    """
+    if session_name == "WB_SESSION":
+        return "WB_ACCESS_TOKEN"
+    prefix = "WB_SESSION_"
+    if session_name.startswith(prefix) and session_name[len(prefix):].isdigit():
+        return "WB_ACCESS_TOKEN_" + session_name[len(prefix):]
+    return None
+
+
+def gh_set_secret(name, value, repo):
+    """把一条 Secret 写进仓库。返回 (ok, 失败原因)。"""
+    proc = subprocess.run(
+        ["gh", "secret", "set", name, "--repo", repo],
+        input=value.encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0:
+        return False, proc.stderr.decode("utf-8", "replace").strip()
+    return True, ""
+
+
 def save_session(sess):
     """把续期后的登录态写回 GitHub Secret。
 
@@ -486,14 +513,16 @@ def save_session(sess):
     if not os.environ.get("GH_TOKEN"):
         return False, "缺少 GH_TOKEN"
     payload = json.dumps(sess, ensure_ascii=False)
-    proc = subprocess.run(
-        ["gh", "secret", "set", name, "--repo", repo],
-        input=payload.encode("utf-8"),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    if proc.returncode != 0:
-        return False, proc.stderr.decode("utf-8", "replace").strip()
+    ok, why = gh_set_secret(name, payload, repo)
+    if not ok:
+        return False, why
+    # 兼容用的那一条也得跟着换。它不会自己过期，但 access token 只有 28 天寿命：
+    # 不同步更新的话，它会在某天悄悄变成一张废票，回退到它的时候直接 401。
+    compat = access_secret_name(name)
+    if compat:
+        cok, cwhy = gh_set_secret(compat, sess.get("access") or "", repo)
+        if not cok:
+            log("  [续期] 登录态已写回，但 %s 更新失败：%s" % (compat, cwhy))
     return True, ""
 
 
@@ -510,6 +539,30 @@ def persist_ready():
         and os.environ.get("GH_TOKEN")
         and shutil.which("gh")
     )
+
+
+def build_headers(token):
+    return {
+        "Accept": "application/json",
+        "Authorization": "Bearer %s" % token,
+        "Content-Type": "application/json",
+        "User-Agent": "WorkBuddy",
+    }
+
+
+def run_all(headers, endpoint):
+    """签到 + 猫猫。猫猫异常不影响签到结论。"""
+    log("=== 1/2 签到 ===")
+    checkin_ok, checkin = run_checkin(headers, endpoint)
+    log("  结论：%s" % checkin["report"])
+
+    log("=== 2/2 猫猫旅行 ===")
+    try:
+        buddy = run_buddy(headers, endpoint)
+    except Exception as e:
+        buddy = {"result": "ERROR", "report": "猫猫模块异常（%s: %s）" % (type(e).__name__, e)}
+    log("  结论：%s" % buddy.get("report", ""))
+    return checkin_ok, checkin, buddy
 
 
 # ---------------------------------------------------------------- 主流程
@@ -536,6 +589,7 @@ def main():
     # 自动续期：access token 快到期就换一次，并把新的一对写回 Secret。
     # 续期失败不中断本次运行 —— 旧 access token 还在有效期内就继续用。
     need_renew = bool(sess and needs_refresh(sess))
+    already_renewed = False  # 本次运行是否已经成功续过期
     if need_renew and not persist_ready():
         warnings.append(
             "缺少 WB_SYNC_TOKEN（或 gh CLI），本次跳过续期：没有写回能力时续期会白白"
@@ -551,6 +605,7 @@ def main():
             renewed = refresh_session(sess, endpoint)
             sess = renewed
             token = renewed["access"]
+            already_renewed = True
             log("  [续期] 已换新 access token，到期 %s" % _fmt_time(renewed.get("expires")))
             if not renewed.get("refresh"):
                 warnings.append("WorkBuddy 续期时没有补发新的 refresh token，这个登录态不能再自动续期了")
@@ -570,24 +625,45 @@ def main():
                 warnings.append("自动续期失败（%s），旧 token 也已过期" % e)
                 log("  [续期] 失败：%s" % e)
 
-    headers = {
-        "Accept": "application/json",
-        "Authorization": "Bearer %s" % token,
-        "Content-Type": "application/json",
-        "User-Agent": "WorkBuddy",
-    }
+    headers = build_headers(token)
+    checkin_ok, checkin, buddy = run_all(headers, endpoint)
 
-    log("=== 1/2 签到 ===")
-    checkin_ok, checkin = run_checkin(headers, endpoint)
-    log("  结论：%s" % checkin["report"])
-
-    # 猫猫独立 try：任何异常都不影响签到结论
-    log("=== 2/2 猫猫旅行 ===")
-    try:
-        buddy = run_buddy(headers, endpoint)
-    except Exception as e:
-        buddy = {"result": "ERROR", "report": "猫猫模块异常（%s: %s）" % (type(e).__name__, e)}
-    log("  结论：%s" % buddy.get("report", ""))
+    # 401 补救：服务端说这张 access token 无效，但 session 里很可能还有一张
+    # 有效的 refresh。只在能写回 Secret 时才动手 —— 否则换到新的却存不回去，
+    # 等于把唯一的票烧掉。重试是安全的：签到接口幂等，今天领过会返回 ALREADY。
+    if checkin.get("result") == "AUTH" and sess and sess.get("refresh"):
+        if already_renewed:
+            # 刚换的新 token 就被拒：再续一次大概率还是坏票，只会白烧 refresh token
+            warnings.append("本次运行已经续过期，签到仍然 401：这张 refresh token "
+                            "救不回来，请在本机重跑 wb_signin.py")
+            log("  [续期] 本次已续过，跳过再次补救")
+        elif not persist_ready():
+            warnings.append("签到返回 401，但没有 WB_SYNC_TOKEN，无法续期补救；"
+                            "请在本机重跑 wb_signin.py")
+            log("  [续期] 401 后跳过补救：未配置 WB_SYNC_TOKEN，无法写回 Secret")
+        else:
+            log("=== 401 补救：续期后重试一次 ===")
+            try:
+                renewed = refresh_session(sess, endpoint)
+            except Exception as e:
+                warnings.append("签到返回 401，尝试续期也没成功（%s）；"
+                                "请在本机重跑 wb_signin.py" % e)
+                log("  [续期] 补救失败：%s" % e)
+            else:
+                sess = renewed
+                log("  [续期] 补救成功，新 access 到期 %s" % _fmt_time(renewed.get("expires")))
+                ok, why = save_session(renewed)
+                if ok:
+                    log("  [续期] 新登录态已写回 Secret %s" % os.environ.get("WB_SESSION_SECRET"))
+                else:
+                    warnings.append("401 后已续期，但写回 Secret 失败（%s）："
+                                    "请尽快在本机重跑 wb_signin.py" % why)
+                    log("  [续期] 写回失败：%s" % why)
+                headers = build_headers(renewed["access"])
+                checkin_ok, checkin, buddy = run_all(headers, endpoint)
+                if checkin.get("result") == "AUTH":
+                    warnings.append("续期后重试仍然是 401：这张 refresh token 救不回来，"
+                                    "请在本机重跑 wb_signin.py")
 
     # 整体成败只看签到：签到成功即成功
     overall_ok = checkin_ok
