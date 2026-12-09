@@ -1,0 +1,90 @@
+name: WB 远端续期演练
+
+# 只用于验证「401 后自动续期」在 GitHub Actions 里能不能真正跑通。
+# 放在旁支分支上，不影响 main 的定时任务。
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "smoke=只验证能否读写 Secret（零风险）；rehearse401=用真 refresh token 演练 401"
+        required: true
+        default: smoke
+        type: choice
+        options:
+          - smoke
+          - rehearse401
+      confirm:
+        description: "rehearse401 需要填 OK 才会真跑（会消费一次 refresh token 并轮换回去）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# 和每日任务同一组，避免与真实运行同时消费同一个 refresh token
+concurrency:
+  group: wb-daily
+  cancel-in-progress: false
+
+jobs:
+  rehearse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境自检
+        run: |
+          set -euo pipefail
+          echo "gh: $(command -v gh || echo 缺失)"
+          gh --version | head -n 1 || true
+          python3 -V
+
+      - name: smoke — WB_SYNC_TOKEN 能否读写 Secret
+        if: github.event.inputs.mode == 'smoke'
+        env:
+          GH_TOKEN: ${{ secrets.WB_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::WB_SYNC_TOKEN 不存在"
+            exit 1
+          fi
+          printf 'ok-%s' "$(date +%s)" | gh secret set WB_SMOKE_TEST --repo "$GITHUB_REPOSITORY"
+          gh secret list --repo "$GITHUB_REPOSITORY" | grep -q '^WB_SMOKE_TEST' && echo "读回成功"
+          gh secret delete WB_SMOKE_TEST --repo "$GITHUB_REPOSITORY"
+          echo "::notice::WB_SYNC_TOKEN 具备 Secrets 读写权限"
+
+      - name: rehearse401 — 故意用坏 access token 跑一遍
+        if: github.event.inputs.mode == 'rehearse401'
+        env:
+          GH_TOKEN: ${{ secrets.WB_SYNC_TOKEN }}
+          WB_SESSION_RAW: ${{ secrets.WB_SESSION }}
+          WB_SESSION_SECRET: WB_SESSION
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event.inputs.confirm }}" != "OK" ]; then
+            echo "::error::confirm 不是 OK，拒绝执行（避免误消费 refresh token）"
+            exit 1
+          fi
+          if [ -z "${WB_SESSION_RAW:-}" ]; then
+            echo "::error::Secret WB_SESSION 不存在"
+            exit 1
+          fi
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import sys
+
+          sys.path.insert(0, os.getcwd())
+          sess = json.loads(os.environ["WB_SESSION_RAW"])
+          # 只把 access 换成废票：refresh token 保持真的，
+          # 这样才能走到「401 -> 续期 -> 重试」这条线上路径
+          sess["access"] = "REHEARSAL-BROKEN-ACCESS"
+          os.environ["WB_SESSION"] = json.dumps(sess)
+          os.environ["FEISHU_WEBHOOK"] = ""
+
+          import wb_auto
+          code = wb_auto.main()
+          print("演练结束 exit=%s" % code)
+          PYEOF
