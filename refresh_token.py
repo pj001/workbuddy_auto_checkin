@@ -150,23 +150,27 @@ process.stdin.on('end', () => {
 
 
 def find_auth_file():
-    """按平台探测凭据文件；WORKBUDDY_AUTH_FILE 可覆盖。"""
+    """按平台探测凭据文件；WORKBUDDY_AUTH_FILE 可覆盖。
+
+    新版客户端（5.13.x）把登录态写在 ~/.workbuddy/auth/workbuddy-desktop.info，
+    而旧版路径 AppData/Local/CodeBuddyExtension/Data/Public/auth/ 可能残留过期
+    文件。多个候选同时存在时取最近修改的那个，避免导出旧 token。"""
     override = os.environ.get("WORKBUDDY_AUTH_FILE")
     if override:
         return override if os.path.exists(override) else None
     home = os.path.expanduser("~")
     local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
     candidates = [
+        os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),
         os.path.join(local, "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info"),
         os.path.join(local, "workbuddy-desktop.info"),
         os.path.join(home, "Library", "Application Support", "workbuddy-desktop.info"),
         os.path.join(home, ".config", "workbuddy-desktop.info"),
-        os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),
     ]
-    for c in candidates:
-        if os.path.exists(c):
-            return c
-    return None
+    existing = [c for c in candidates if os.path.exists(c)]
+    if not existing:
+        return None
+    return max(existing, key=os.path.getmtime)
 
 
 def _app_from_versions(root):
@@ -395,6 +399,7 @@ def main():
     auth_file = find_auth_file()
     if not auth_file:
         raise SystemExit("未找到凭据文件，请设置 WORKBUDDY_AUTH_FILE")
+    sys.stderr.write("凭据文件：%s\n" % auth_file)
     session = load_session(auth_file)
     token = session.get("auth", {}).get("accessToken")
     if not token:
