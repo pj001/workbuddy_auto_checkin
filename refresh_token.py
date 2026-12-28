@@ -169,32 +169,72 @@ def find_auth_file():
     return None
 
 
+def _app_from_versions(root):
+    """在 WorkBuddy 安装根的 versions/ 下找真正的 Electron 二进制。
+
+    新版客户端（实测 5.12.3）顶层的 WorkBuddy.exe 只是激活启动壳：它会吞掉
+    ELECTRON_RUN_AS_NODE -e 的内联 JS，stdout 只输出 activation-log，导致解密助手
+    拿不到 JSON 回复。真正能跑内联 JS 的二进制在 versions/<版本>/WorkBuddy-app.exe。
+    多版本共存时取版本号最大的那个。找不到则返回 None。
+    """
+    versions_dir = os.path.join(root, "versions")
+    if not os.path.isdir(versions_dir):
+        return None
+    candidates = []
+    for name in os.listdir(versions_dir):
+        app = os.path.join(versions_dir, name, "WorkBuddy-app.exe")
+        if os.path.isfile(app):
+            candidates.append((name, app))
+    if not candidates:
+        return None
+
+    def version_key(item):
+        # 版本目录名形如 5.12.3；数字段按数值排，其余退化为字符串比较。
+        return tuple((1, int(p)) if p.isdigit() else (0, p)
+                     for p in re.split(r"[.\-_]", item[0]))
+
+    candidates.sort(key=version_key, reverse=True)
+    return candidates[0][1]
+
+
 def _versions_child(exe):
     """5.12.3 起的 WorkBuddy.exe 是 .NET 启动器外壳：它拉起真正的 Electron 主程序
     （同目录 versions\\<版本>\\WorkBuddy-app.exe），但不转发子进程 stdout，只回传
     自己的 activation-log 日志，因此不能直接当解密助手用。这里返回版本号最高的
     真实主程序；目录不存在或没有子程序时返回 None（沿用旧版单体 exe）。"""
-    entries_dir = os.path.join(os.path.dirname(exe), "versions")
-    try:
-        entries = os.listdir(entries_dir)
-    except OSError:
+    return _app_from_versions(os.path.dirname(exe))
+
+
+def _resolve_override(override):
+    """解析 WORKBUDDY_EXE：允许指向真 Electron、顶层启动壳或安装根目录。
+
+    新版客户端里顶层 WorkBuddy.exe 只是启动壳，无法执行内联 JS；若 override
+    指向它，优先切到同目录 versions/<版本>/WorkBuddy-app.exe。
+    """
+    path = os.path.abspath(override)
+    if os.path.isdir(path):
+        app = _app_from_versions(path)
+        if app:
+            return app
+        shell = os.path.join(path, "WorkBuddy.exe")
+        return shell if os.path.isfile(shell) else None
+    if not os.path.isfile(path):
         return None
-    def sort_key(name):
-        return [int(x) if x.isdigit() else 0 for x in re.split(r"[._]", name)]
-    for entry in sorted(entries, key=sort_key, reverse=True):
-        child = os.path.join(entries_dir, entry, "WorkBuddy-app.exe")
-        if os.path.isfile(child):
-            return child
-    return None
+    if os.path.basename(path).lower() != "workbuddy-app.exe":
+        app = _app_from_versions(os.path.dirname(path))
+        if app:
+            return app
+    return path
 
 
 def find_runtime():
     """定位 WorkBuddy 可执行文件：环境变量 → 常见安装目录 → 注册表。"""
     override = os.environ.get("WORKBUDDY_EXE")
     if override:
-        if os.path.isfile(override):
-            return os.path.abspath(override)
-        raise SystemExit("WORKBUDDY_EXE 指向的文件不存在")
+        resolved = _resolve_override(override)
+        if not resolved:
+            raise SystemExit("WORKBUDDY_EXE 指向的文件不存在")
+        return resolved
     home = os.path.expanduser("~")
     local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
     candidates = [os.path.join(local, "Programs", "WorkBuddy", "WorkBuddy.exe")]
